@@ -103,6 +103,17 @@ function downloadDialog(ctx, model) {
 }
 
 function registerEngine(ctx) {
+	// The extension point is newer than the manifest's apiVersion, so an older
+	// host reaches this line without it: say which LearnHarness build is needed
+	// rather than failing with "ctx.registerDictationEngine is not a function",
+	// which explains nothing to whoever installed this.
+	if (typeof ctx.registerDictationEngine !== "function") {
+		throw new Error(
+			"Local dictation (tinyasr) needs a LearnHarness build with the plugin dictation engine extension point. " +
+				"The current build does not have it; use the fork that adds it: " +
+				"https://github.com/matteounitn/learnharness (branch feat/dictation-local-engine).",
+		);
+	}
 	ctx.registerDictationEngine({
 		id: ENGINE_ID,
 		label: ENGINE_LABEL,

@@ -105,6 +105,17 @@ test("activation registers the engine and publishes its settings rows", async ()
 	);
 });
 
+test("activation on a host without the extension point names the build that has it", async () => {
+	const harness = fakeContext({});
+	delete harness.ctx.registerDictationEngine;
+	const frontend = await import(MAIN);
+	await assert.rejects(frontend.activate(harness.ctx), error => {
+		assert.match(error.message, /needs a LearnHarness build with the plugin dictation engine extension point/);
+		assert.match(error.message, /feat\/dictation-local-engine/);
+		return true;
+	});
+});
+
 test("a language with no model is refused with a message naming the engine", async () => {
 	const { engine, calls } = await activate({ installed: [] });
 	const status = await engine.current.ready("ja", { signal: new AbortController().signal });

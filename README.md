@@ -13,10 +13,21 @@ computer.
 - tinyasr is **GPL-3.0-or-later**, so this plugin is too; see `LICENSE` and
   `NOTICE.tinyasr`.
 
+> **Read the requirements first.** This plugin needs a LearnHarness build that
+> has the plugin dictation engine extension point. No released version has it
+> yet — see [Requirements](#requirements).
+
 ## Requirements
 
-- LearnHarness **0.8.0** or newer (the release that exposes
-  `registerDictationEngine`).
+- **A LearnHarness build that exposes `registerDictationEngine`.** No released
+  version has it: the extension point currently lives only on the fork
+  [`matteounitn/learnharness`](https://github.com/matteounitn/learnharness),
+  branch [`feat/dictation-local-engine`](https://github.com/matteounitn/learnharness/tree/feat/dictation-local-engine).
+  Build that branch (or install the app built from it) and this plugin works;
+  on any stock release, including 0.8.0, **Settings → Dictation has no Engine
+  row** and the plugin refuses to activate with a message saying so. This
+  plugin is the reference implementation of an extension point that has not
+  been merged upstream yet.
 - Node.js 22+ for building.
 - About 32–52 MiB on disk per language family you actually dictate in, plus
   2.1 MiB for the shared voice-activity model. A dictation also holds the model
