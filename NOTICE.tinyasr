@@ -1,0 +1,77 @@
+tinyasr — bundled WebAssembly module
+===================================
+
+This plugin runs tinyasr (https://github.com/dkaraush/tinyasr), a small
+streaming speech recogniser compiled to WebAssembly. tinyasr is licensed under
+the GNU General Public License, version 3 or (at your option) any later
+version (GPL-3.0-or-later). The plugin links against it, so the plugin as a
+whole is distributed under GPL-3.0-or-later; see LICENSE.
+
+Pinned revision
+---------------
+
+Every bundled asset and every downloaded model comes from this commit:
+
+    https://github.com/dkaraush/tinyasr/commit/074a32767c4e9a1088355399156372b38ee09354
+
+Bundled assets
+--------------
+
+assets/tinyasr.wasm
+    Upstream path: web/tinyasr-relaxed.wasm at the pinned revision
+    SHA-256:       aa77e7546850d72b02d0b51b1595347cbac09bd838b143000e8d9d9910ecf18b
+    Size:          598,123 bytes
+
+    The "relaxed" build was chosen over upstream's web/tinyasr.wasm: it uses the
+    WebAssembly SIMD relaxed-simulation instructions for byte-identical output at
+    roughly 13% lower decode time. It is redistributed here unchanged, under
+    GPL-3.0-or-later.
+
+    SHA-256 above is of the exact bytes shipped in this package, so an installed
+    copy can be verified with:
+
+        sha256sum dist/assets/tinyasr.wasm
+
+Downloaded at runtime (not redistributed)
+-----------------------------------------
+
+The speech models are NOT part of this package and are NOT redistributed by it.
+On first use for a language the plugin downloads the matching package from the
+upstream repository over HTTPS and verifies the SHA-256 of its *decompressed*
+content before the model is installed. The digests below are of the gunzipped
+.tzf / .onnx bytes, which is exactly what is written to disk.
+
+    en-es-it-pt.tzf.gz  93d31b5893148bc52012611ad0075fd84d1b51eee5b32bac8fca39fa1c8afdf3   36,923,569 bytes
+    en-ru-uk.tzf.gz     78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69   38,257,705 bytes
+    fr-de.tzf.gz        18d414e8063fc51930fde88790432d1072043f8a23962c494371471d3cdbb4dc   37,013,290 bytes
+    ar.tzf.gz           9d7104277ee5cb5e6e2b66ad135ea1eea841ea43b1eb4108227e1ad47bcfaf41   47,732,701 bytes
+    zh.tzf.gz           77e634e6b16298862169df056b9f279dc9d4fd13f982eccc4f690c86a35e1bdd   49,852,403 bytes
+    en-fa.tzf.gz        35464d05b0f542c898a1194fb7d5abcb99f2743760abcf4dc48934e08a0583c8   34,619,127 bytes
+    id-ms.tzf.gz        6cf71c6dff66da4e56b82cba4aa1b2042674cd3da3ba599e84e9fdf9b3533b3b   37,020,915 bytes
+    tr-az.tzf.gz        7026d94521e77c9a85daa14a24a5b255cb27fce9455de2bb4d1c92a3ff2cd3e6   37,020,527 bytes
+    hi-mr-ur.tzf.gz     8b936c34c4aa1857425c016e5e304db87419129d3509835fd539ade5ddd4a133   42,916,681 bytes
+    pl-cs-sk.tzf.gz     85fe86f3c4dd21c290d8e564def1b3c0b45c92590a39f17baf3205d16189ca84   39,697,123 bytes
+    silero_vad.onnx.gz  f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31    2,204,103 bytes
+
+URLs are https://raw.githubusercontent.com/dkaraush/tinyasr/074a32767c4e9a1088355399156372b38ee09354/models/<file>.
+
+Voice activity detection
+------------------------
+
+silero_vad.onnx is Silero VAD (https://github.com/snakers4/silero-vad),
+released under the MIT licence. It is downloaded at runtime with the models and,
+like them, is not redistributed by this package. tinyasr ships it in the same
+model package directory as the .tzf files.
+
+Training data attribution
+-------------------------
+
+The tinyasr models are trained on YODAS v3 (https://yodas.cc), the ESPnet
+project's YouTube-originated speech corpus (https://github.com/espnet/espnet),
+which is distributed under the Creative Commons Attribution 3.0 licence
+(CC BY 3.0, https://creativecommons.org/licenses/by/3.0/). Any use of the
+models, or of transcripts produced with them, must credit YODAS/ESPnet as the
+source of the training data as that licence requires.
+
+The models are downloaded from the tinyasr project, not from this plugin, and
+this plugin adds no restriction of its own on top of those licences.

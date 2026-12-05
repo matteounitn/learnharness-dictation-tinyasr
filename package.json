@@ -1,0 +1,18 @@
+{
+	"name": "learnharness-dictation-tinyasr",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"description": "Local dictation engine for LearnHarness, running the tinyasr WebAssembly model instead of a cloud service.",
+	"license": "GPL-3.0-or-later",
+	"scripts": {
+		"build": "node scripts/build.mjs",
+		"check": "node scripts/check.mjs",
+		"sdk": "node scripts/build-sdk.mjs",
+		"test": "node --test tests/*.test.cjs",
+		"install:local": "npm run build && node scripts/install-plugin-local.mjs"
+	},
+	"devDependencies": {
+		"esbuild": "0.28.2"
+	}
+}

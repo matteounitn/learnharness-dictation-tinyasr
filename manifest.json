@@ -1,0 +1,11 @@
+{
+	"apiVersion": 1,
+	"id": "dictation-tinyasr",
+	"name": "Local dictation (tinyasr)",
+	"version": "0.1.0",
+	"minAppVersion": "0.8.0",
+	"description": "Dictate with a local tinyasr model instead of a cloud service. The model downloads once per language family (~31 MiB) and runs offline. tinyasr is GPL-3.0-or-later.",
+	"author": "LearnHarness community",
+	"main": "main.js",
+	"backend": "backend.cjs"
+}
