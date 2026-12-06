@@ -31,21 +31,49 @@ function activate(ctx) {
 	const store = createModelStore({ directory: dataDirectory });
 	const pool = createEnginePool({
 		wasmPath: join(ctx.directory, "assets", "tinyasr.wasm"),
+		mtWasmPath: join(ctx.directory, "assets", "tinyasr-mt.wasm"),
 		modelsDirectory: store.modelsDirectory,
+		getEngineOptions: () => decoderOptions(settings),
 		getIdleMs: () => settings.idleMinutes * 60_000,
 	});
 
 	const notify = (topic, data) => ctx.events.emit(topic, data);
 
 	const sessions = new Map();
+	// Sessions whose decoder is closing but not closed yet. They are out of the
+	// map so an in-flight frame finds nothing to push into, yet they still hold
+	// their worker: recycling it here would cut the sentence being drained.
+	let closing = 0;
 	let serial = 0;
+	// Set when a settings change lands mid-dictation: the running session keeps
+	// its worker, and the last one to close replaces it.
+	let stale = false;
 
 	/** The state the frontend paints, kept plain so it survives the JSON bridge. */
 	function state() {
 		return {
 			settings,
+			// What the warm engine actually got, which is not always what the
+			// settings ask for: a machine without atomics support falls back to
+			// the single-threaded engine, and the settings panel repeats this.
+			threads: warmThreads().threads,
+			pooled: warmThreads().pooled,
 			installed: MODEL_PACKAGES.filter(one => store.installed(one.name)).map(one => one.name),
 		};
+	}
+
+	/**
+	 * What the warm worker reports about itself, or nulls when none is up.
+	 *
+	 * A worker that exists but has not spawned yet reports nulls too: "not
+	 * running" and "running the fallback" must not look the same.
+	 */
+	function warmThreads() {
+		for (const model of MODEL_PACKAGES) {
+			const worker = pool.peek(model.name);
+			if (worker?.threads) return { threads: worker.threads, pooled: worker.pooled };
+		}
+		return { threads: null, pooled: null };
 	}
 
 	function meter(name) {
@@ -142,17 +170,45 @@ function activate(ctx) {
 		if (!session || session.closed) return { text: "" };
 		session.closed = true;
 		sessions.delete(id);
-		const payload = await enqueue(session, () =>
-			session.worker.request(`/stream/finish${discard ? "?discard=1" : ""}`, { method: "POST" }),
-		);
-		if (discard) return { text: "" };
-		return { text: joinText(session.transcript.consume(payload?.events), session.transcript.settle()) };
+		closing += 1;
+		let payload;
+		try {
+			payload = await enqueue(session, () =>
+				session.worker.request(`/stream/finish${discard ? "?discard=1" : ""}`, { method: "POST" }),
+			);
+		} finally {
+			closing -= 1;
+		}
+		const text = discard
+			? ""
+			: joinText(session.transcript.consume(payload?.events), session.transcript.settle());
+		// A pending recycle is housekeeping: stopping a worker takes as long as its
+		// shutdown, and the last word of a dictation must not wait for that.
+		if (idle() && stale) {
+			stale = false;
+			void pool.recycle();
+		}
+		return { text };
+	}
+
+	/** True when no dictation is holding a worker, not even one that is draining. */
+	function idle() {
+		return sessions.size === 0 && closing === 0;
 	}
 
 	async function applySettings(patch) {
+		const before = decoderOptions(settings);
 		settings = mergeSettings(settings, patch);
 		writeSettings(dataDirectory, settings);
-		pool.armAll();
+		const after = decoderOptions(settings);
+		// The decoder and the thread count are fixed when a model loads, so a
+		// change to either only takes effect on a fresh worker. A live dictation
+		// keeps the worker it started on — killing it would cut the sentence —
+		// and the change waits for the last session to close.
+		const changed = before.beam !== after.beam || before.lowCpu !== after.lowCpu || before.threads !== after.threads;
+		if (!changed) pool.armAll();
+		else if (!idle()) stale = true;
+		else await pool.recycle();
 		return state();
 	}
 

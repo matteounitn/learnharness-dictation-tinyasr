@@ -3,13 +3,18 @@
 /**
  * Binding to the tinyasr WebAssembly build (GPL-3.0-or-later).
  *
- * It imports exactly one thing, `env.now`, and exports its own linear memory.
+ * Two upstream builds are shipped. The single-threaded one imports exactly one
+ * thing, `env.now`, and exports its own linear memory. The atomics build
+ * (`-mt`) imports a shared `env.memory` and an `env.parallel_for`, and hands
+ * each parallel step to helper threads; it is preferred because the search
+ * dominates the cost of a decode and it parallelises well.
+ *
  * Every call that returns a pointer must be paired with a `tinyasr_dealloc`
- * of the length that was allocated: the build is compiled with
- * `panic = "abort"`, so a mismatched free traps the instance instead of
- * raising a catchable error. This module therefore never frees a pointer it
- * did not allocate and never keeps a memory view across an allocation, since
- * growing the memory detaches every existing view.
+ * of the length that was allocated: the builds are compiled with
+ * `panic = "abort"`, so a mismatched free traps the instance instead of raising
+ * a catchable error. This module therefore never frees a pointer it did not
+ * allocate and never keeps a memory view across an allocation, since growing
+ * the memory detaches every existing view.
  *
  * Only the streaming path is bound: dictation feeds live frames and never
  * needs a whole-file transcription.
@@ -17,21 +22,101 @@
 
 const { readFileSync } = require("node:fs");
 
+const { startPool, threadCount } = require("./parallel.cjs");
+
 /** Rate the model was trained at, and the rate the host captures at. */
 const SAMPLE_RATE = 16000;
 
 const now = () => performance.now() / 1000;
 
 /**
- * Loads the module and the model files, and returns a session factory.
+ * Loads the engine from disk and returns a session factory.
  *
- * @param {{ wasmPath: string, modelPath: string, vadPath: string }} paths
+ * @param {{ wasmPath: string, mtWasmPath?: string, modelPath: string, vadPath: string, threads?: number }} paths
  */
 async function loadEngine(paths) {
-	const module = await WebAssembly.compile(readFileSync(paths.wasmPath));
-	const api = new WebAssembly.Instance(module, { env: { now } }).exports;
+	const threads = threadCount(paths.threads);
+	const threaded = threads > 1 ? await compileThreaded(paths, threads) : null;
+	return threaded ?? compileSingle(paths);
+}
 
-	const memory = () => new Uint8Array(api.memory.buffer);
+/**
+ * Compiles the atomics build and raises its helper pool.
+ *
+ * @returns {Promise<object | null>} the engine, or null when it cannot run
+ */
+async function compileThreaded(paths, threads) {
+	let module;
+	let memory;
+	try {
+		module = await WebAssembly.compile(readFileSync(paths.mtWasmPath));
+		memory = new WebAssembly.Memory({ initial: 1024, maximum: 16384, shared: true });
+	} catch {
+		// No atomics support, or the asset is missing: the single-threaded build
+		// below is a complete engine, so this is a downgrade, not a failure.
+		return null;
+	}
+
+	let pool = null;
+	return bind({
+		module,
+		threads,
+		pooled: true,
+		paths,
+		env: {
+			memory,
+			now,
+			// The library asks the host to run a step: the pool does the work,
+			// and this thread takes its share too.
+			parallel_for: (count, task, context) => pool.parallelFor(count, task, context),
+		},
+		ready: async (api) => {
+			pool = await startPool({
+				module,
+				memory,
+				api,
+				control: new SharedArrayBuffer(64),
+				threads,
+			});
+		},
+		// `tinyasr_set_parallel_for` takes the loaded models, not the instance,
+		// so it runs once the load has produced them: before that call the
+		// library has no pool and would run every step on the calling thread.
+		afterLoad: (api, models) => api.tinyasr_set_parallel_for(models, api.tinyasr_web_parallel_for(), 0, threads),
+		closed: () => pool?.close() ?? Promise.resolve(),
+		// Read through the pool so a caller can tell a threaded engine from one
+		// that was configured for threads but never offloaded a step.
+		steps: () => pool?.steps() ?? 0,
+	});
+}
+
+/** Compiles the single-threaded build. */
+function compileSingle(paths) {
+	return WebAssembly.compile(readFileSync(paths.wasmPath)).then((module) =>
+		bind({ module, threads: 1, pooled: false, paths, env: { now } }),
+	);
+}
+
+/**
+ * Instantiates one compiled module and wraps it into the session factory.
+ *
+ * @param {object} options
+ * @param {WebAssembly.Module} options.module compiled build
+ * @param {number} options.threads threads this instance may use
+ * @param {boolean} options.pooled whether the atomics build ran, rather than the fallback
+ * @param {{ modelPath: string, vadPath: string }} options.paths
+ * @param {object} options.env the module's imports
+ * @param {((api: object) => Promise<void>) | undefined} [options.ready] wiring before the model load
+ * @param {((api: object, models: number) => void) | undefined} [options.afterLoad] wiring after it
+ * @param {(() => Promise<void>) | undefined} [options.closed] teardown of anything `ready` raised
+ * @param {(() => number) | undefined} [options.steps] steps offloaded to helpers so far
+ */
+async function bind({ module, threads, pooled, paths, env, ready, afterLoad, closed, steps }) {
+	const api = new WebAssembly.Instance(module, { env }).exports;
+	if (ready) await ready(api);
+
+	const heap = api.memory ?? env.memory;
+	const memory = () => new Uint8Array(heap.buffer);
 	const allocBytes = (bytes) => {
 		const pointer = api.tinyasr_alloc(bytes.length);
 		if (!pointer) throw new Error("tinyasr ran out of memory allocating input");
@@ -39,7 +124,11 @@ async function loadEngine(paths) {
 		return [pointer, bytes.length];
 	};
 	const allocString = (text) => allocBytes(new TextEncoder().encode(`${text}\0`));
-	const release = ([pointer, length]) => {
+	// Tolerates an absent buffer: the model load allocates three and frees all
+	// three from one `finally`, which runs even if the second never landed.
+	const release = (buffer) => {
+		if (!buffer) return;
+		const [pointer, length] = buffer;
 		if (pointer) api.tinyasr_dealloc(pointer, length);
 	};
 	const readString = (pointer) => {
@@ -50,13 +139,22 @@ async function loadEngine(paths) {
 		return new TextDecoder().decode(bytes.subarray(pointer, end));
 	};
 
-	const asr = allocBytes(readFileSync(paths.modelPath));
-	const vad = allocBytes(readFileSync(paths.vadPath));
+	// The three buffers are allocated inside the `try`: a throw between two
+	// allocations would otherwise leave the earlier one in the heap with nothing
+	// holding it, and the heap is the worker's whole life.
 	const errorLength = 256;
-	const errorPointer = api.tinyasr_alloc(errorLength);
+	let asr;
+	let vad;
+	let errorPointer;
 	let models;
 	let failure = null;
 	try {
+		asr = allocBytes(readFileSync(paths.modelPath));
+		vad = allocBytes(readFileSync(paths.vadPath));
+		errorPointer = api.tinyasr_alloc(errorLength);
+		// `tinyasr_load` writes its message here, so a zero pointer would have it
+		// write at the heap base; `allocBytes` throws the same way for its own.
+		if (!errorPointer) throw new Error("tinyasr ran out of memory reporting a load failure");
 		models = api.tinyasr_load(asr[0], asr[1], vad[0], vad[1], errorPointer, errorLength);
 		failure = readString(errorPointer);
 	} finally {
@@ -65,6 +163,15 @@ async function loadEngine(paths) {
 		if (errorPointer) api.tinyasr_dealloc(errorPointer, errorLength);
 	}
 	if (!models) throw new Error(failure || "tinyasr refused to load the model");
+	try {
+		if (afterLoad) afterLoad(api, models);
+	} catch (error) {
+		// The instance is unusable from here, so the caller never gets a factory
+		// to dispose: the model and the pool have to go now.
+		api.tinyasr_free(models);
+		if (closed) await closed();
+		throw error;
+	}
 
 	const version = api.tinyasr_version();
 	const chunkMs = api.tinyasr_chunk_ms(models);
@@ -102,7 +209,10 @@ async function loadEngine(paths) {
 		// pages holding it stay pinned for the session's lifetime.
 		let capacity = SAMPLE_RATE * 4;
 		let scratch = api.tinyasr_alloc(capacity * 4);
-		if (!scratch) throw new Error("tinyasr ran out of memory starting a stream");
+		if (!scratch) {
+			api.tinyasr_session_free(session);
+			throw new Error("tinyasr ran out of memory starting a stream");
+		}
 
 		let finished = false;
 		const ensure = (samples) => {
@@ -136,7 +246,7 @@ async function loadEngine(paths) {
 				if (samples.length === 0) return [];
 				ensure(samples.length);
 				// The view is rebuilt after every allocation: growth detaches it.
-				new Float32Array(api.memory.buffer, scratch, samples.length).set(samples);
+				new Float32Array(heap.buffer, scratch, samples.length).set(samples);
 				return drain(api.tinyasr_session_push(session, scratch, samples.length));
 			},
 			/** Closes the session and returns every remaining final event. */
@@ -158,14 +268,15 @@ async function loadEngine(paths) {
 		};
 	}
 
-	function dispose() {
+	async function dispose() {
 		if (models) {
 			api.tinyasr_free(models);
 			models = null;
 		}
+		if (closed) await closed();
 	}
 
-	return { version, chunkMs, languages, openStream, dispose };
+	return { version, chunkMs, languages, threads, pooled, steps: steps ?? (() => 0), openStream, dispose };
 }
 
 module.exports = { SAMPLE_RATE, loadEngine };

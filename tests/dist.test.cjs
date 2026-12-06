@@ -23,7 +23,7 @@ const ASSETS = process.env.TINYASR_TEST_ASSETS;
 
 const missingAssets = () => {
 	if (!ASSETS) return "TINYASR_TEST_ASSETS is not set (a model is 31 MiB, too large to ship as a fixture)";
-	for (const file of ["en-es-it-pt.tzf", "silero_vad.onnx"]) {
+	for (const file of ["en-es-it-pt.tzf", "silero_vad.onnx", "tinyasr-mt.wasm"]) {
 		if (!existsSync(join(ASSETS, file))) return `${join(ASSETS, file)} does not exist`;
 	}
 	return null;
@@ -44,7 +44,9 @@ test("the packaged tree holds every file the host and the engine need", () => {
 		"main.js",
 		"backend.cjs",
 		"worker.cjs",
+		"parallel-helper.cjs",
 		"assets/tinyasr.wasm",
+		"assets/tinyasr-mt.wasm",
 		"LICENSE",
 		"NOTICE.tinyasr",
 		"README.md",
@@ -64,6 +66,20 @@ test("the worker is self-contained: it resolves nothing beside itself", () => {
 	const relatives = source.match(/require\("\.\/[^"]+"\)/g) ?? [];
 	assert.deepEqual(relatives, [], "a bundled worker must not require a sibling source file");
 	assert.match(source, /https?:\/\/|127\.0\.0\.1/, "the bundled worker looks like it lost its server code");
+});
+
+test("the bundled worker reaches its helper threads through a path that exists", () => {
+	build();
+	// The helper is loaded by a runtime string (`join(__dirname, …)`), so neither
+	// the bundler nor a `require("./…")` scan can notice it going missing. The
+	// engine then falls back to one thread with no error at all, and a user who
+	// chose four threads would never be told.
+	const source = readFileSync(need("worker.cjs"), "utf8");
+	const names = [...source.matchAll(/join\(__dirname, "(parallel-helper\.cjs)"\)/g)].map(match => match[1]);
+	assert.deepEqual(names, ["parallel-helper.cjs"], "the bundled worker must look for the helper beside itself");
+	assert.ok(existsSync(need(names[0])), "the helper the worker asks for must be packaged");
+	const helper = readFileSync(need("parallel-helper.cjs"), "utf8");
+	assert.match(helper, /tinyasr_web_task/, "the helper must be the pool worker, not a stale or empty file");
 });
 
 test("the packaged backend spawns the packaged worker and completes a session", guarded, async () => {
@@ -89,9 +105,10 @@ test("the packaged backend spawns the packaged worker and completes a session", 
 		assert.deepEqual((await call("state")).installed, ["en-es-it-pt"]);
 		const { session } = await call("open", { language: "it" });
 		const frame = Buffer.alloc(2048 * 2).toString("base64");
-		for (let sent = 0; sent < 4; sent += 1) assert.equal(typeof (await call("push", { session, frame })).text, "string");
-		const ending = await call("finish", { session });
-		assert.equal(typeof ending.text, "string");
+		// Silence commits nothing, and that is a value the plugin has to produce:
+		// a bridge that mangled the text would land on a non-empty string.
+		for (let sent = 0; sent < 4; sent += 1) assert.equal((await call("push", { session, frame })).text, "");
+		assert.equal((await call("finish", { session })).text, "");
 	} finally {
 		for (const cleanup of cleanups) await cleanup();
 		rmSync(data, { recursive: true, force: true });

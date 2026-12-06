@@ -34,8 +34,12 @@ const START_TIMEOUT_MS = 20_000;
 function createWorker({
 	name,
 	wasmPath,
+	mtWasmPath,
 	modelPath,
 	vadPath,
+	// Absent means "the engine defaults are fine", which is what a test or a
+	// caller that never changes a decoder setting wants.
+	getEngineOptions = () => ({}),
 	getIdleMs,
 	onIdle,
 	command = process.execPath,
@@ -44,6 +48,9 @@ function createWorker({
 	const token = randomBytes(24).toString("hex");
 	let child = null;
 	let url = null;
+	// What the engine reported when it started: null until it has announced.
+	let threads = null;
+	let pooled = null;
 	let log = "";
 	let starting = null;
 	let stopping = null;
@@ -107,15 +114,23 @@ function createWorker({
 				}
 				const line = buffer.slice(0, newline).trim();
 				settle();
-				let port = Number.NaN;
+				let announced;
 				try {
-					port = JSON.parse(line).port;
+					announced = JSON.parse(line);
 				} catch {
 					reject(new Error(`the dictation engine failed to start: ${line.slice(0, 200)}`));
 					return;
 				}
-				if (Number.isInteger(port) && port > 0 && port <= 65535) resolve(port);
-				else reject(new Error(`the dictation engine announced an unusable port: ${line.slice(0, 80)}`));
+				const port = announced?.port;
+				if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+					reject(new Error(`the dictation engine announced an unusable port: ${line.slice(0, 80)}`));
+					return;
+				}
+				resolve({
+					port,
+					threads: Number.isInteger(announced.threads) ? announced.threads : null,
+					pooled: typeof announced.pooled === "boolean" ? announced.pooled : null,
+				});
 			};
 			const timer = setTimeout(() => fail("the dictation engine did not start in time"), START_TIMEOUT_MS);
 			timer.unref?.();
@@ -128,7 +143,10 @@ function createWorker({
 	async function start() {
 		if (disposed) throw new Error("the tinyasr dictation plugin was unloaded");
 		if (!existsSync(wasmPath)) throw new Error("the tinyasr WebAssembly module is missing from the plugin bundle");
-		const handle = spawn(command, [workerPath, JSON.stringify({ wasmPath, modelPath, vadPath })], {
+		// Read at spawn, not at settings save: the thread count is fixed when the
+		// models load, so a change takes effect with the next worker.
+		const config = { wasmPath, mtWasmPath, modelPath, vadPath, ...getEngineOptions() };
+		const handle = spawn(command, [workerPath, JSON.stringify(config)], {
 			stdio: ["pipe", "pipe", "pipe"],
 			// In the desktop app `process.execPath` is the Electron binary; this
 			// makes the child run as Node instead of opening a second app window.
@@ -149,23 +167,29 @@ function createWorker({
 			if (child !== handle) return;
 			child = null;
 			url = null;
+			threads = null;
+			pooled = null;
 			clearIdle();
 		});
 		handle.once("exit", () => {
 			if (child !== handle) return;
 			child = null;
 			url = null;
+			threads = null;
+			pooled = null;
 			clearIdle();
 		});
-		let port;
+		let started;
 		try {
-			port = await readPort(handle);
+			started = await readPort(handle);
 		} catch (error) {
 			handle.kill("SIGKILL");
 			throw error;
 		}
 		child = handle;
-		url = `http://127.0.0.1:${port}`;
+		url = `http://127.0.0.1:${started.port}`;
+		threads = started.threads;
+		pooled = started.pooled;
 		arm();
 		return url;
 	}
@@ -196,6 +220,8 @@ function createWorker({
 			const handle = child;
 			child = null;
 			url = null;
+			threads = null;
+			pooled = null;
 			clearIdle();
 			if (!handle || handle.exitCode !== null) {
 				resolve();
@@ -218,6 +244,14 @@ function createWorker({
 		ensure,
 		request,
 		arm,
+		/** Threads the running engine uses, or null when none is running. */
+		get threads() {
+			return threads;
+		},
+		/** Whether the running engine got the threaded build rather than the fallback. */
+		get pooled() {
+			return pooled;
+		},
 		stop,
 		dispose() {
 			disposed = true;
@@ -226,7 +260,7 @@ function createWorker({
 	};
 }
 
-function createEnginePool({ wasmPath, modelsDirectory, getIdleMs, onIdle }) {
+function createEnginePool({ wasmPath, mtWasmPath, modelsDirectory, getEngineOptions, getIdleMs, onIdle }) {
 	const workers = new Map();
 
 	function workerFor(name) {
@@ -239,8 +273,10 @@ function createEnginePool({ wasmPath, modelsDirectory, getIdleMs, onIdle }) {
 		const worker = createWorker({
 			name,
 			wasmPath,
+			mtWasmPath,
 			modelPath: join(modelsDirectory, `${name}.tzf`),
 			vadPath: join(modelsDirectory, "silero_vad.onnx"),
+			getEngineOptions,
 			getIdleMs,
 			onIdle: gone => {
 				if (workers.get(gone) === worker) workers.delete(gone);
@@ -253,9 +289,24 @@ function createEnginePool({ wasmPath, modelsDirectory, getIdleMs, onIdle }) {
 
 	return {
 		workerFor,
+		/** The worker already running for `name`, without spawning one. */
+		peek: name => workers.get(name) ?? null,
 		/** Restarts every countdown, for a settings change that moves it. */
 		armAll() {
 			for (const worker of workers.values()) worker.arm();
+		},
+		/**
+		 * Drops the warm workers, so the next dictation spawns one that reads the
+		 * current settings.
+		 *
+		 * The thread count and the decoder arguments are fixed when a model
+		 * loads, and a worker with `idleMinutes: 0` is never collected on its
+		 * own: without this a settings change would look like it did nothing.
+		 */
+		async recycle() {
+			const all = [...workers.values()];
+			workers.clear();
+			await Promise.all(all.map(worker => worker.stop()));
 		},
 		async dispose() {
 			const all = [...workers.values()];

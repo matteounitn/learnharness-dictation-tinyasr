@@ -101,7 +101,7 @@ test("activation registers the engine and publishes its settings rows", async ()
 	assert.equal(rows.length, 1);
 	assert.deepEqual(
 		rows[0].rows.map(row => row.key),
-		["decoding", "lowCpu", "idleMinutes"],
+		["decoding", "threads", "lowCpu", "idleMinutes"],
 	);
 });
 
@@ -292,4 +292,54 @@ test("a failing push reports the error and ends the run", async () => {
 		calls.some(([operation]) => operation === "cancel"),
 		"a dead session must be dropped by the backend, not left in its map",
 	);
+});
+
+test("the thread row says so when the machine runs the fallback engine", async () => {
+	// The backend reports which build it managed to run; the row is the only
+	// place a user could notice that the setting bought nothing.
+	const settings = { decoding: "balanced", threads: 0, lowCpu: false, idleMinutes: 5 };
+	const harness = await activate({
+		settings,
+		call: async () => ({ settings, threads: 1, pooled: false, installed: [] }),
+	});
+	const threads = harness.rows.at(-1).rows.find(row => row.key === "threads");
+	assert.match(threads.description, /cannot run the threaded engine, whatever is chosen here/);
+});
+
+test("opening a dictation republishes the row with the engine the worker got", async () => {
+	// The worker is born inside `open`, not while the model is downloaded, so
+	// that call is the first moment a fallback is observable. Without this the
+	// row would stay silent until the user happened to change a setting.
+	let pooled = true;
+	const settings = { decoding: "balanced", threads: 0, lowCpu: false, idleMinutes: 5 };
+	const harness = await activate({
+		settings,
+		call: async operation => ({
+			settings,
+			threads: pooled ? 4 : 1,
+			pooled,
+			installed: ["en-es-it-pt"],
+			session: "s1",
+		}),
+	});
+	const rowBefore = harness.rows.at(-1).rows.find(row => row.key === "threads");
+	assert.doesNotMatch(rowBefore.description, /cannot run the threaded engine/);
+	assert.equal(harness.calls.filter(([name]) => name === "open").length, 0, "nothing is open yet");
+	const run = await harness.engine.current.open({
+		language: "it",
+		onTranscript: () => {},
+		onError: () => {},
+		signal: new AbortController().signal,
+	});
+	// The engine fell back to the single-threaded build, and the next open says so.
+	pooled = false;
+	await run.finish();
+	await harness.engine.current.open({
+		language: "it",
+		onTranscript: () => {},
+		onError: () => {},
+		signal: new AbortController().signal,
+	});
+	const rowAfter = harness.rows.at(-1).rows.find(row => row.key === "threads");
+	assert.match(rowAfter.description, /cannot run the threaded engine/);
 });

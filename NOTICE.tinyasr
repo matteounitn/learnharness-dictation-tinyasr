@@ -32,6 +32,22 @@ assets/tinyasr.wasm
 
         sha256sum dist/assets/tinyasr.wasm
 
+assets/tinyasr-mt.wasm
+    Upstream path: web/tinyasr-mt-relaxed.wasm at the pinned revision
+    SHA-256:       7f73e218adade72c5fac0b30a89f32e77174ad254184d4afcdfc1d1338833398
+    Size:          634,380 bytes
+
+    The same recogniser built with WebAssembly threads: it imports a shared
+    memory and an `env.parallel_for` instead of owning its memory, and runs the
+    beam search of its full-context passes on helper threads. The library starts
+    no thread of its own; this plugin supplies the pool with Node's
+    `worker_threads`. On a machine without shared-memory or atomics support the
+    plugin falls back to the single-threaded module above, which is a complete
+    engine at a lower speed. Redistributed here unchanged, under
+    GPL-3.0-or-later.
+
+        sha256sum dist/assets/tinyasr-mt.wasm
+
 Downloaded at runtime (not redistributed)
 -----------------------------------------
 

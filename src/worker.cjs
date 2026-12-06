@@ -9,7 +9,7 @@
  * that runs LearnHarness; the parent sees the exit and spawns a fresh worker on
  * the next dictation.
  *
- * Protocol: exactly one line, `{"port":<number>}`, on stdout once the server
+ * Protocol: exactly one line, `{"port":<number>,"threads":<n>,"pooled":<bool>}`, on stdout once the server
  * listens on an ephemeral loopback port. The parent then speaks HTTP with the
  * bearer token it passed through the environment, which is deleted here
  * immediately so nothing this process starts can read it.
@@ -28,6 +28,8 @@ function readConfig() {
 	const raw = process.argv[2];
 	if (!raw) throw new Error("the tinyasr worker was started without a configuration");
 	const config = JSON.parse(raw);
+	// `mtWasmPath` is optional: without it the engine falls back to the
+	// single-threaded build, which is a complete engine at a lower speed.
 	for (const key of ["wasmPath", "modelPath", "vadPath"]) {
 		if (typeof config[key] !== "string" || !config[key]) {
 			throw new Error(`the tinyasr worker configuration is missing ${key}`);
@@ -87,6 +89,7 @@ async function main() {
 	delete process.env[TOKEN_VARIABLE];
 
 	const engine = await loadEngine(config);
+	process.stderr.write(`tinyasr: engine ready on ${engine.threads} thread${engine.threads === 1 ? "" : "s"}\n`);
 
 	// One live session at a time: a loaded model carries one decoder, and the
 	// host gives dictation a single microphone.
@@ -181,6 +184,11 @@ async function main() {
 						version: engine.version,
 						chunkMs: engine.chunkMs,
 						languages: engine.languages,
+						// What the engine actually got: `pooled` false means the atomics
+						// build did not run and this is the single-threaded fallback.
+						threads: engine.threads,
+						pooled: engine.pooled,
+						steps: engine.steps(),
 						streaming: live !== null,
 					});
 					return;
@@ -188,6 +196,11 @@ async function main() {
 				await handleStream(request, response, path);
 			} catch (error) {
 				reply(response, error?.status ?? 500, { error: error?.message ?? "dictation failed" });
+				// A lost helper leaves the Wasm frames that ran on it unfinished, so
+				// this instance cannot be trusted with another step. Answering the
+				// request first tells the caller what happened; exiting hands the
+				// next dictation to a fresh worker instead of a wedged one.
+				if (error?.fatal) setTimeout(() => process.exit(1), 50).unref();
 			}
 		})();
 	});
@@ -197,12 +210,20 @@ async function main() {
 		server.once("error", reject);
 		server.listen(0, "127.0.0.1", resolve);
 	});
-	process.stdout.write(`${JSON.stringify({ port: server.address().port })}\n`);
+	// The announcement carries what the engine actually got: the host repeats it
+	// in the settings row, so the silent single-threaded fallback is visible
+	// instead of looking like the thread setting did nothing.
+	process.stdout.write(
+		`${JSON.stringify({ port: server.address().port, threads: engine.threads, pooled: engine.pooled })}\n`,
+	);
+	// The parent reads one line and may close the pipe; without a listener that
+	// EPIPE is an unhandled `error` and would kill the worker mid-dictation.
+	process.stdout.on("error", () => {});
 
 	const shutdown = () => {
 		closeLive(false);
-		server.close(() => {
-			engine.dispose();
+		server.close(async () => {
+			await engine.dispose();
 			process.exit(0);
 		});
 		// Never hang on a socket the parent forgot about.

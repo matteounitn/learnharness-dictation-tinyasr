@@ -31,7 +31,7 @@ const TOKEN_VARIABLE = "LEARNHARNESS_TINYASR_TOKEN";
 
 const missing = () => {
 	if (!ASSETS) return "TINYASR_TEST_ASSETS is not set (a model is 31 MiB, too large to ship as a fixture)";
-	for (const file of ["tinyasr.wasm", "en-es-it-pt.tzf", "silero_vad.onnx"]) {
+	for (const file of ["tinyasr.wasm", "tinyasr-mt.wasm", "en-es-it-pt.tzf", "silero_vad.onnx"]) {
 		if (!existsSync(join(ASSETS, file))) return `${join(ASSETS, file)} does not exist`;
 	}
 	return null;
@@ -69,8 +69,8 @@ function frames(samples) {
 
 const frameOf = view => Buffer.from(view.buffer, view.byteOffset, view.byteLength).toString("base64");
 
-async function startWorker() {
-	const child = spawn(process.execPath, [WORKER, JSON.stringify(config(ASSETS))], {
+async function startWorker(extra = {}) {
+	const child = spawn(process.execPath, [WORKER, JSON.stringify(config(ASSETS, extra))], {
 		stdio: ["pipe", "pipe", "pipe"],
 		env: { ...process.env, [TOKEN_VARIABLE]: TOKEN },
 	});
@@ -89,11 +89,13 @@ async function startWorker() {
 	return { child, port, call };
 }
 
-function config(directory) {
+function config(directory, extra = {}) {
 	return {
 		wasmPath: join(directory, "tinyasr.wasm"),
+		mtWasmPath: join(directory, "tinyasr-mt.wasm"),
 		modelPath: join(directory, "en-es-it-pt.tzf"),
 		vadPath: join(directory, "silero_vad.onnx"),
+		...extra,
 	};
 }
 
@@ -127,6 +129,7 @@ test("the worker refuses unauthenticated calls and reports the loaded model", { 
 		assert.equal(health.ok, true);
 		assert.equal(health.chunkMs, 320);
 		assert.deepEqual(health.languages, ["en", "es", "it", "pt"]);
+		assert.ok(Number.isInteger(health.threads) && health.threads >= 1, "the health payload reports the thread count");
 	} finally {
 		child.kill("SIGTERM");
 	}
@@ -218,3 +221,90 @@ async function run(call, notifications) {
 	assert.deepEqual(await call("push", { session: second.session, frame: frameOf(new Int16Array(2048)) }), { text: "" });
 	assert.deepEqual(await call("finish", { session: second.session }), { text: "" });
 }
+
+test("recognition spreads over the threads the settings asked for", { ...guarded }, async () => {
+	// Two, not four: this machine's automatic count is four, so a setting that
+	// was ignored would land on four and the assertion would pass for free.
+	const threaded = await startWorker({ threads: 2 });
+	try {
+		assert.equal((await threaded.call("/health")).threads, 2, "two threads were asked for and the machine can run them");
+		const started = await threaded.call("/stream/start?language=it", { method: "POST" });
+		assert.equal(started.language, "it");
+		const silence = new Float32Array(2048);
+		for (let sent = 0; sent < 8; sent += 1) {
+			assert.ok(Array.isArray((await threaded.call("/stream/push", { method: "POST", body: silence.buffer })).events));
+		}
+		assert.ok(Array.isArray((await threaded.call("/stream/finish", { method: "POST" })).events));
+		// `threads` is what the instance was configured with; `steps` is the
+		// evidence that the library actually offloaded work to the helpers. A
+		// pool wired up before the models load looks identical but never runs.
+		const health = await threaded.call("/health");
+		assert.equal(health.pooled, true, "the health payload says the threaded build ran");
+		assert.ok(health.steps > 0, "the helpers must have run at least one step");
+	} finally {
+		threaded.child.kill("SIGTERM");
+	}
+});
+
+test("a missing threaded module falls back to one thread instead of failing", { ...guarded }, async () => {
+	// The fallback is deliberate, so it must be observable: the health payload
+	// reports what was actually used, which is the only signal a user would have
+	// when a setting they chose did not take effect.
+	const single = await startWorker({ mtWasmPath: join(ASSETS, "absent-mt.wasm"), threads: 4 });
+	try {
+		const health = await single.call("/health");
+		assert.equal(health.threads, 1);
+		assert.equal(health.pooled, false, "the fallback says so instead of looking configured");
+		assert.equal(health.steps, 0, "a single-threaded engine offloads nothing");
+	} finally {
+		single.child.kill("SIGTERM");
+	}
+});
+
+test("a settings change waits for the live dictation instead of cutting it", { ...guarded }, async () => {
+	const data = mkdtempSync(join(tmpdir(), "tinyasr-settings-"));
+	mkdirSync(join(data, "models"), { recursive: true });
+	copyFileSync(join(ASSETS, "en-es-it-pt.tzf"), join(data, "models", "en-es-it-pt.tzf"));
+	copyFileSync(join(ASSETS, "silero_vad.onnx"), join(data, "models", "silero_vad.onnx"));
+
+	const handlers = new Map();
+	const cleanups = [];
+	require("../src/backend.cjs").activate({
+		directory: ROOT,
+		dataDirectory: data,
+		signal: new AbortController().signal,
+		handle: (name, handler) => handlers.set(name, handler),
+		events: { emit: () => {} },
+		cleanup: cleanup => cleanups.push(cleanup),
+	});
+	const call = (name, input) => handlers.get(name)(input);
+
+	try {
+		const frame = frameOf(new Int16Array(2048));
+		// Warm a worker on the default thread count first, so the change below
+		// has something to replace.
+		await call("save-settings", { settings: { threads: 1 } });
+		const warm = await call("open", { language: "it" });
+		await call("push", { session: warm.session, frame });
+		await call("finish", { session: warm.session });
+		assert.equal((await call("state")).threads, 1, "the warm worker reports the threads it actually got");
+
+		// The decoder and thread count are fixed when a model loads, so the new
+		// value can only take effect on a fresh worker — but killing the live one
+		// would cut the sentence the user is dictating.
+		const live = await call("open", { language: "it" });
+		await call("save-settings", { settings: { threads: 2 } });
+		assert.equal((await call("push", { session: live.session, frame })).text, "", "a silent frame commits nothing");
+		assert.equal((await call("finish", { session: live.session })).text, "", "silence has no transcript");
+
+		// The change waited for the session to close, and the next one runs on a
+		// worker that read the new settings.
+		const after = await call("open", { language: "it" });
+		assert.equal((await call("push", { session: after.session, frame })).text, "");
+		await call("finish", { session: after.session });
+		assert.equal((await call("state")).threads, 2, "the replacement worker was spawned with the new thread count");
+	} finally {
+		for (const cleanup of cleanups) await cleanup();
+		rmSync(data, { recursive: true, force: true });
+	}
+});

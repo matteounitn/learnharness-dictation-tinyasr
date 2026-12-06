@@ -44,8 +44,8 @@ npm run build
 ```
 
 `dist/` is the complete plugin package (`manifest.json`, `main.js`,
-`backend.cjs`, `worker.cjs`, `assets/tinyasr.wasm`, `LICENSE`,
-`NOTICE.tinyasr`, this README).
+`backend.cjs`, `worker.cjs`, `parallel-helper.cjs`, `assets/tinyasr.wasm`,
+`assets/tinyasr-mt.wasm`, `LICENSE`, `NOTICE.tinyasr`, this README).
 
 Install it with the bundled helper, pointing at the plugins directory shown in
 **Settings → Community plugins**:
@@ -82,9 +82,14 @@ capture worklet ──int16 frames──▶ frontend (main.js)
                                      │  base64 over ctx.call("push")
                                      ▼
                               backend.cjs ──float32 HTTP──▶ worker.cjs
-                                     │                        │
-                              models on disk            tinyasr.wasm
+                                     │                     │        │
+                              models on disk        tinyasr-mt.wasm │
+                                                           └── helper ── helper
 ```
+
+The worker loads the threaded build and spreads the beam search over helper
+threads, and falls back to the single-threaded module when the machine cannot
+run it.
 
 Three properties are load-bearing:
 
@@ -103,6 +108,52 @@ Three properties are load-bearing:
    `panic = "abort"`, so an internal wasm trap cannot be caught from JavaScript
    and would take the whole server down. In a child process it kills only
    itself, and the next dictation starts a fresh worker.
+
+## Settings
+
+**Settings → Community plugins → Local dictation (tinyasr) → Configure**:
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| Recognition speed | Balanced | Greedy takes the first path through each sentence: the fastest pass, the least accurate. |
+| Recognition threads | Automatic (up to four) | How many threads recognition may use. Four is where the measured curve flattens; a fifth only makes the helpers wait. |
+| Low CPU mode | off | Decodes less often while you speak. It does not force a single thread. |
+| Keep the model loaded | 5 minutes | A loaded model holds its memory until its process closes; zero keeps it for the session. |
+
+The thread count and the decoder choice are fixed when a model loads, so
+changing one closes the warm worker and the next dictation spawns a fresh one.
+That costs about a quarter of a second on the next start. Changing either while
+a dictation is open waits for that dictation to finish, which is why the new
+value applies from the next one.
+
+If the machine cannot run the threaded build at all, the recogniser falls back
+to the single-threaded module and the thread row says so: a setting that buys
+nothing should not look like one that does.
+
+Measured on a Ryzen 7 5800H with the Italian pack, recognition alone (no model
+download, warm worker), wall clock to finish a dictation:
+
+| Audio | One thread | Two threads | Four threads |
+| --- | --- | --- | --- |
+| 4.8 s, time to finish | 4.1–4.4 s | 3.3–3.6 s | 2.8–3.2 s |
+| 4.8 s, CPU spent | 4.2–4.5 s | 5.2–5.5 s | 6.6–7.0 s |
+| 30 s, time to finish | 26.5 s | — | 18.3 s |
+| 30 s, CPU spent | 25.8 s | — | 48.9 s |
+
+The ranges are there because this is a laptop, not a benchmark rig, and the
+spread between runs of the same build is a few hundred milliseconds.
+
+The transcript is the same text at any thread count. The time saved is paid for
+in total CPU: helpers work less efficiently than one thread doing everything,
+they just finish sooner. Over a long dictation the four-thread engine can spend
+almost twice the CPU of the one-thread engine for a third less waiting, so
+threads are a latency choice, not an efficiency one. The default is automatic,
+and the same row pins a laptop on battery to one thread.
+
+Low CPU mode costs nothing measurable once recognition is spread over threads:
+it throttles the intermediate passes, and those are no longer the bottleneck.
+Over a 30 s dictation, four threads with low CPU on and off came out within
+noise of each other (18.6 s against 18.2 s of CPU).
 
 The int16→float32 conversion happens in the backend, because the capture worklet
 emits linear16 and tinyasr's streaming entry point reads float32. Frames that
@@ -138,6 +189,10 @@ Portuguese afterwards is free.
 - `assets/tinyasr.wasm` is the upstream `web/tinyasr-relaxed.wasm` at commit
   [`074a327`](https://github.com/dkaraush/tinyasr/commit/074a32767c4e9a1088355399156372b38ee09354),
   redistributed unchanged under GPL-3.0-or-later.
+- `assets/tinyasr-mt.wasm` is the upstream `web/tinyasr-mt-relaxed.wasm` at the
+  same commit, the threaded build of the same recogniser, redistributed
+  unchanged under the same licence. Its helper threads are ordinary Node
+  `worker_threads`, so it needs no cross-origin isolation.
 - **The models are not redistributed here.** They are downloaded from the
   tinyasr repository at runtime, verified against pinned SHA-256 digests, and
   stored in the plugin data directory.

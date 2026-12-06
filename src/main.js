@@ -102,7 +102,7 @@ function downloadDialog(ctx, model) {
 	};
 }
 
-function registerEngine(ctx) {
+function registerEngine(ctx, onState) {
 	// The extension point is newer than the manifest's apiVersion, so an older
 	// host reaches this line without it: say which LearnHarness build is needed
 	// rather than failing with "ctx.registerDictationEngine is not a function",
@@ -143,6 +143,10 @@ function registerEngine(ctx) {
 		},
 		async open({ language, onTranscript, onError, signal }) {
 			const { session } = await ctx.call("open", { language });
+			// The worker is born in this call, so this is the first moment the engine
+			// can report the threads it actually got. The row is cosmetic: a failed
+			// read must not cost the dictation that just opened.
+			onState(await ctx.call("state").catch(() => null));
 			/** Set once the run ends: no frame is accepted and no word is emitted after it. */
 			let sealed = false;
 			/** The single terminal call, shared so two stop paths cannot both reach the worker. */
@@ -220,18 +224,28 @@ function registerEngine(ctx) {
  */
 function settingsPublisher(ctx) {
 	let schema = null;
+	// What the engine actually got, so a row can say when the machine cannot run
+	// the threaded build; nulls until the backend has reported a warm worker.
+	let engineState = { pooled: null };
 	const publish = settings => {
-		const next = { rows: settingsRows(settings, save) };
+		const next = { rows: settingsRows(settings, save, engineState) };
 		if (schema) schema.update(next);
 		else schema = ctx.registerSettings(next);
 	};
-	const save = async patch => publish((await ctx.call("save-settings", { settings: patch })).settings);
-	return { publish, dispose: () => schema?.dispose() };
+	const refresh = state => {
+		// A caller that could not read the state passes null: the rows keep the
+		// settings they were last given rather than reverting to a blank engine.
+		if (!state) return;
+		engineState = { pooled: state.pooled ?? null };
+		publish(state.settings);
+	};
+	const save = async patch => refresh(await ctx.call("save-settings", { settings: patch }));
+	return { refresh, dispose: () => schema?.dispose() };
 }
 
 export async function activate(ctx) {
 	const settings = settingsPublisher(ctx);
-	settings.publish((await ctx.call("state")).settings);
-	registerEngine(ctx);
+	settings.refresh(await ctx.call("state"));
+	registerEngine(ctx, settings.refresh);
 	ctx.cleanup(() => settings.dispose());
 }

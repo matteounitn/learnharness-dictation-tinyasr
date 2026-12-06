@@ -52,10 +52,23 @@ await Promise.all([
 		platform: "node",
 		target: "node22",
 	}),
+	// Each helper thread is a `worker_threads` entry of its own, loaded by a
+	// runtime path (`parallel.cjs` resolves it beside itself), so the bundler
+	// cannot inline it: it is emitted as a fourth file instead.
+	build({
+		entryPoints: [source("parallel-helper.cjs")],
+		outfile: output("parallel-helper.cjs"),
+		bundle: true,
+		format: "cjs",
+		platform: "node",
+		target: "node22",
+	}),
 	...["manifest.json", "LICENSE", "NOTICE.tinyasr", "README.md"].map(file =>
 		copyFile(deliverable(file), output(file)),
 	),
-	copyFile(deliverable("assets", "tinyasr.wasm"), output("assets", "tinyasr.wasm")),
+	...["tinyasr.wasm", "tinyasr-mt.wasm"].map(file =>
+		copyFile(deliverable("assets", file), output("assets", file)),
+	),
 ]);
 
 console.log(`Built ${out}`);
